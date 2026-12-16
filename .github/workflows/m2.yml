@@ -1,0 +1,174 @@
+name: Build XAGA kernel
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xaga-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/.ghcup
+          sudo apt-get clean
+          df -h
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex gawk \
+            libssl-dev libelf-dev libncurses-dev libtinfo5 \
+            python3 python-is-python3 perl \
+            cpio zip unzip rsync patch ccache \
+            p7zip-full lz4 xz-utils zstd file
+          sudo apt-get clean
+
+      - name: Cache Android Clang r416183b
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/clang-r416183b
+          key: xaga-clang-r416183b-v1
+
+      - name: Install Android Clang r416183b
+        shell: bash
+        run: |
+          if [ ! -x "$HOME/toolchains/clang-r416183b/bin/clang" ]; then
+            mkdir -p "$HOME/toolchains/clang-r416183b"
+            curl -fsSL \
+              'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz' \
+              | tar -xz -C "$HOME/toolchains/clang-r416183b"
+          fi
+          "$HOME/toolchains/clang-r416183b/bin/clang" --version
+
+      - name: Apply Docker kernel config and prepare build script
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          config_path = Path("arch/arm64/configs/gki_defconfig")
+          options = [
+              "POSIX_MQUEUE",
+              "CGROUP_DEVICE",
+              "PID_NS",
+              "IPC_NS",
+              "BRIDGE_NETFILTER",
+              "NETFILTER_XT_MATCH_ADDRTYPE",
+              "SYSVIPC",
+              "CGROUP_PIDS",
+              "CFS_BANDWIDTH",
+          ]
+
+          result = []
+          seen = set()
+          for line in config_path.read_text().splitlines():
+              matched = next(
+                  (
+                      name
+                      for name in options
+                      if line.startswith(f"CONFIG_{name}=")
+                      or line == f"# CONFIG_{name} is not set"
+                  ),
+                  None,
+              )
+              if matched is None:
+                  result.append(line)
+              elif matched not in seen:
+                  result.append(f"CONFIG_{matched}=y")
+                  seen.add(matched)
+
+          for name in options:
+              if name not in seen:
+                  result.append(f"CONFIG_{name}=y")
+
+          config_path.write_text("\n".join(result) + "\n")
+          PY
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          script_path = Path("buildebug.sh")
+          script = script_path.read_text()
+
+          old_path = 'export PATH="<the-patch-to-your-clang>/clang/bin:$PATH"'
+          new_path = 'export PATH="$HOME/toolchains/clang-r416183b/bin:$PATH"'
+          assert old_path in script, "unexpected toolchain PATH line"
+          script = script.replace(old_path, new_path)
+
+          old_thread = 'THREAD="-j$(nproc --all)"'
+          new_thread = (
+              'RAM_KB=$(awk \'/MemTotal/ {print $2}\' /proc/meminfo)\n'
+              'if [ "$RAM_KB" -lt 12582912 ]; then\n'
+              '  THREAD="-j2"\n'
+              'else\n'
+              '  THREAD="-j$(nproc --all)"\n'
+              'fi'
+          )
+          assert old_thread in script, "unexpected THREAD line"
+          script = script.replace(old_thread, new_thread, 1)
+
+          old_menu = (
+              'make CC="ccache clang" CXX="ccache clang++" '
+              'LLVM=1 LLVM_IAS=1 O=out menuconfig'
+          )
+          new_menu = (
+              'make CC="ccache clang" CXX="ccache clang++" '
+              'LLVM=1 LLVM_IAS=1 O=out olddefconfig'
+          )
+          assert old_menu in script, "unexpected menuconfig command"
+          script = script.replace(old_menu, new_menu, 1)
+
+          assert "rm *.zip" in script, "unexpected zip cleanup command"
+          script = script.replace("rm *.zip", "rm -f ./*.zip", 1)
+
+          script_path.write_text(script)
+          PY
+
+      - name: Build kernel and AnyKernel package
+        shell: bash
+        run: |
+          export PATH="$HOME/toolchains/clang-r416183b/bin:$PATH"
+          ccache -z
+          bash -e -o pipefail ./buildebug.sh 2>&1 | tee build-all.log
+          ccache -s || true
+          find . -maxdepth 1 -name 'Android12-*.zip' -print -quit | grep -q .
+
+      - name: Upload kernel package and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaga-kernel-${{ github.run_number }}
+          path: |
+            Android12-*.zip
+            build-all.log
+            kernel.log
+          if-no-files-found: warn
+          retention-days: 30
