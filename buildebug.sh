@@ -17,7 +17,7 @@ ZIMAGE_DIR="$KERNEL_DIR/out/arch/arm64/boot"
 echo ">>> 拉取 SukiSU-Ultra 并设置版本..."
 # 如果 KernelSU 目录存在则删除
 [ -d "KernelSU" ] && rm -rf KernelSU
-curl -LSs "https://raw.githubusercontent.com/ShirkNeko/SukiSU-Ultra/main/kernel/setup.sh" | bash -s susfs-main
+curl -LSsf "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/builtin/kernel/setup.sh" | bash -s builtin
 cd KernelSU
 KSU_VERSION="$(expr "$(git rev-list --count main)" "+" 10606)"
 export KSU_VERSION
@@ -34,7 +34,7 @@ if [ -d "susfs4ksu" ]; then
   git pull
   cd ..
 else
-  git clone https://github.com/shirkneko/susfs4ksu.git -b gki-android12-5.10 --depth=1
+  git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android12-5.10 --depth=1
 fi
 
 # Clone/update SukiSU_patch
@@ -45,14 +45,14 @@ if [ -d "SukiSU_patch" ]; then
   git pull
   cd ..
 else
-  git clone https://github.com/ShirkNeko/SukiSU_patch.git --depth=1
+  git clone https://github.com/SukiSU-Nova/SukiSU_patch.git --depth=1
 fi
 
 # 应用 SUSFS 相关补丁
 echo ">>> 应用 SUSFS 及 hook 补丁..."
 # 复制补丁文件
 cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch \
-   ./SukiSU_patch/hooks/new_hooks.patch \
+   ./SukiSU_patch/hooks/scope_min_manual_hooks_v1.6.patch \
    .
 
 # 复制文件系统相关文件
@@ -65,7 +65,7 @@ patch -p1 < 50_add_susfs_in_gki-android12-5.10.patch || true
 # 应用隐藏补丁
 cp ./SukiSU_patch/69_hide_stuff.patch ./
 patch -p1 -F 3 < 69_hide_stuff.patch
-patch -p1 < new_hooks.patch
+patch -p1 < scope_min_manual_hooks_v1.6.patch
 
 echo ">>> 配置内核选项..."
 DEFCONFIG_FILE=arch/arm64/configs/gki_defconfig
